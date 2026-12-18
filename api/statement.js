@@ -1,5 +1,6 @@
 import { extractText, getDocumentProxy } from 'unpdf';
 import { route, groqChat, httpError, money } from '../lib/groq.js';
+import { parseStatementText, ruleCategory } from '../lib/parse.js';
 
 export const config = { api: { bodyParser: { sizeLimit: '4mb' } } };
 
@@ -33,6 +34,39 @@ categoryIndex is the index in ${JSON.stringify(CATEGORIES)} (use ${CATEGORIES.in
   };
 }
 
+// AI only picks categories for already-parsed rows: small, fast and cheap. Rules are the fallback.
+async function categorize(rows) {
+  const out = rows.map((r) => ruleCategory(r.description, r.type));
+  const uniq = [...new Set(rows.map((r) => `${r.type === 'income' ? '+' : '-'} ${r.description}`))].slice(0, 200);
+  try {
+    const res = await groqChat({
+      json: true,
+      temperature: 0,
+      max_tokens: 900,
+      messages: [
+        {
+          role: 'system',
+          content: `Categorise Indian bank transactions. Categories (by index): ${CATEGORIES.map((c, i) => `${i}=${c}`).join(', ')}.
+"+" lines are money in (use Salary, Other income or Transfers), "-" lines are money out. Return JSON {"c":[index for each line, same order]}.`,
+        },
+        { role: 'user', content: uniq.map((u, i) => `${i}. ${u}`).join('\n') },
+      ],
+    });
+    const map = new Map(uniq.map((u, i) => [u, CATEGORIES[Number(res.c?.[i])]]));
+    rows.forEach((r, i) => {
+      const c = map.get(`${r.type === 'income' ? '+' : '-'} ${r.description}`);
+      const incomeCats = ['Salary', 'Other income', 'Transfers'];
+      if (c && (r.type === 'income' ? incomeCats.includes(c) : c !== 'Salary' && c !== 'Other income')) {
+        // keep a confident rule match if the AI says "Other"
+        if (!(c === 'Other' && out[i] !== 'Other')) out[i] = c;
+      }
+    });
+  } catch (e) {
+    console.warn('categorize fell back to rules:', e.message);
+  }
+  return out;
+}
+
 export default route(async (body) => {
   const { pdfBase64 } = body;
   if (!pdfBase64) throw httpError(400, 'pdfBase64 required');
@@ -53,29 +87,39 @@ export default route(async (body) => {
   }
   if (text.length < 40) throw httpError(422, 'This statement looks like a scanned image, so no text could be read. Please upload a text-based PDF or add details manually.');
 
-  const chunks = [];
-  for (let i = 0; i < text.length && chunks.length < 4; i += 9000) chunks.push(text.slice(i, i + 9000));
-  const results = [];
-  for (const c of chunks) results.push(await extract(c));
-
   const seen = new Set();
   const transactions = [];
   let accountHolder = null;
   let period = null;
-  for (const r of results) {
-    accountHolder = accountHolder || r.accountHolder || null;
-    period = period || r.period || null;
-    for (const t of r.transactions || []) {
-      const amount = Math.abs(Number(String(t.amount).replace(/[,₹\s]/g, '')));
-      if (!amount || !isFinite(amount)) continue;
-      const type = t.type === 'income' ? 'income' : 'expense';
-      const category = CATEGORIES.includes(t.category) ? t.category : 'Other';
-      const date = /^\d{4}-\d{2}-\d{2}$/.test(t.date) ? t.date : null;
-      const description = String(t.description || 'Transaction').slice(0, 80);
-      const k = `${date}|${description}|${amount}|${type}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      transactions.push({ date, description, amount: money(amount), type, category });
+  const push = (t) => {
+    const amount = Math.abs(Number(String(t.amount).replace(/[,₹\s]/g, '')));
+    if (!amount || !isFinite(amount)) return;
+    const type = t.type === 'income' ? 'income' : 'expense';
+    const category = CATEGORIES.includes(t.category) ? t.category : 'Other';
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(t.date) ? t.date : null;
+    const description = String(t.description || 'Transaction').slice(0, 80);
+    const k = `${date}|${description}|${amount}|${type}|${transactions.length}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    transactions.push({ date, description, amount: money(amount), type, category });
+  };
+
+  // 1) Fast rule-based parse (no AI needed for the numbers).
+  const parsed = parseStatementText(text);
+  if (parsed.rows.length >= 2) {
+    accountHolder = parsed.accountHolder;
+    period = parsed.period;
+    const cats = await categorize(parsed.rows);
+    parsed.rows.forEach((r, i) => push({ ...r, category: cats[i] }));
+  } else {
+    // 2) Unusual layout: let the AI read the text.
+    const chunks = [];
+    for (let i = 0; i < text.length && chunks.length < 4; i += 9000) chunks.push(text.slice(i, i + 9000));
+    for (const c of chunks) {
+      const r = await extract(c);
+      accountHolder = accountHolder || r.accountHolder;
+      period = period || r.period;
+      (r.transactions || []).forEach(push);
     }
   }
   if (transactions.length === 0) throw httpError(422, 'No transactions were found in this statement. You can continue by entering your details manually.');
