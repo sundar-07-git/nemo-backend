@@ -104,23 +104,36 @@ export default route(async (body) => {
     transactions.push({ date, description, amount: money(amount), type, category });
   };
 
-  // 1) Fast rule-based parse (no AI needed for the numbers).
+  // 1) Groq reads the statement (dates, descriptions, amounts, in/out, categories).
+  // 2) If Groq is busy or misses rows, the rule-based parser is used, with Groq or rules for categories.
   const parsed = parseStatementText(text);
-  if (parsed.rows.length >= 2) {
-    accountHolder = parsed.accountHolder;
-    period = parsed.period;
-    const cats = await categorize(parsed.rows);
-    parsed.rows.forEach((r, i) => push({ ...r, category: cats[i] }));
-  } else {
-    // 2) Unusual layout: let the AI read the text.
+  let engine = 'groq';
+  let aiRows = [];
+  let aiFailed = false;
+  try {
     const chunks = [];
     for (let i = 0; i < text.length && chunks.length < 4; i += 9000) chunks.push(text.slice(i, i + 9000));
     for (const c of chunks) {
       const r = await extract(c);
       accountHolder = accountHolder || r.accountHolder;
       period = period || r.period;
-      (r.transactions || []).forEach(push);
+      aiRows.push(...(r.transactions || []));
     }
+  } catch (e) {
+    console.warn('Groq extraction failed, using parser:', e.message);
+    aiRows = [];
+    aiFailed = true;
+  }
+  const aiGood = aiRows.length > 0 && aiRows.length >= Math.floor(parsed.rows.length * 0.9);
+  if (aiGood) {
+    aiRows.forEach(push);
+  } else if (parsed.rows.length >= 1) {
+    engine = 'parser';
+    accountHolder = accountHolder || parsed.accountHolder;
+    period = period || parsed.period;
+    // If Groq is rate-limited right now, don't wait again: categorise with rules.
+    const cats = aiFailed ? parsed.rows.map((r) => ruleCategory(r.description, r.type)) : await categorize(parsed.rows);
+    parsed.rows.forEach((r, i) => push({ ...r, category: cats[i] }));
   }
   if (transactions.length === 0) throw httpError(422, 'No transactions were found in this statement. You can continue by entering your details manually.');
 
@@ -131,6 +144,7 @@ export default route(async (body) => {
 
   return {
     preview: text.slice(0, 700),
+    engine,
     pages,
     accountHolder,
     period,
