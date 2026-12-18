@@ -1,0 +1,11 @@
+{
+  "name": "nemo-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Node.js API for the Nemo personal finance app: AI chat, bank statement extraction and voice onboarding (Groq).",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "unpdf": "^3.1.0"
+  }
+}
