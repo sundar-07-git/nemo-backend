@@ -6,20 +6,31 @@ export const config = { api: { bodyParser: { sizeLimit: '4mb' } } };
 const CATEGORIES = ['Salary', 'Other income', 'Rent', 'Groceries', 'Transport', 'Utilities', 'Shopping', 'Entertainment', 'Subscriptions', 'Healthcare', 'Food & dining', 'EMI & loans', 'Transfers', 'Other'];
 
 async function extract(chunk) {
+  // Compact row format keeps token use low (free-tier limits are per minute).
   const out = await groqChat({
     json: true,
     temperature: 0,
-    max_tokens: 4000,
+    max_tokens: 2600,
     messages: [
       {
         role: 'system',
-        content: `You extract transactions from Indian bank statement text. Return JSON {"transactions":[{"date":"YYYY-MM-DD","description":string,"amount":number (positive),"type":"income"|"expense","category":one of ${JSON.stringify(CATEGORIES)}}],"currency":"INR","accountHolder":string|null,"period":string|null}.
-Credits/deposits are income, debits/withdrawals are expense. Skip opening/closing balance lines and headers. Do not invent rows. If unsure of category use "Other".`,
+        content: `Extract every transaction from this Indian bank statement text.
+Return JSON {"rows":[["YYYY-MM-DD","short description (max 6 words)",amount,"in"|"out",categoryIndex]],"holder":string|null,"period":string|null}.
+amount is a positive number. "in" = credit/deposit, "out" = debit/withdrawal. Ignore balance columns, headers and opening/closing balance lines. Do not invent rows.
+categoryIndex is the index in ${JSON.stringify(CATEGORIES)} (use ${CATEGORIES.indexOf('Other')} if unsure).`,
       },
       { role: 'user', content: chunk },
     ],
   });
-  return out;
+  return {
+    accountHolder: out.holder || out.accountHolder || null,
+    period: out.period || null,
+    transactions: (out.rows || []).map((r) =>
+      Array.isArray(r)
+        ? { date: r[0], description: r[1], amount: r[2], type: r[3] === 'in' ? 'income' : 'expense', category: CATEGORIES[Number(r[4])] || 'Other' }
+        : r
+    ),
+  };
 }
 
 export default route(async (body) => {
@@ -43,8 +54,9 @@ export default route(async (body) => {
   if (text.length < 40) throw httpError(422, 'This statement looks like a scanned image, so no text could be read. Please upload a text-based PDF or add details manually.');
 
   const chunks = [];
-  for (let i = 0; i < text.length && chunks.length < 4; i += 14000) chunks.push(text.slice(i, i + 14000));
-  const results = await Promise.all(chunks.map(extract));
+  for (let i = 0; i < text.length && chunks.length < 4; i += 9000) chunks.push(text.slice(i, i + 9000));
+  const results = [];
+  for (const c of chunks) results.push(await extract(c));
 
   const seen = new Set();
   const transactions = [];
